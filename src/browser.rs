@@ -13,7 +13,7 @@ use tokio::net::unix::pipe;
 use tokio::process::{Child, Command};
 
 use crate::cdp::{CdpError, Connection};
-use crate::jar::{Cookie, Jar};
+use crate::jar::{Cookie, Jar, in_site};
 
 /// Google sign-in that returns to `YouTube` once it is done.
 pub const SIGN_IN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F";
@@ -440,7 +440,7 @@ struct CdpCookie {
 fn to_jar(cookies: Vec<CdpCookie>) -> Jar {
     let mut jar = Jar::new();
     for c in cookies {
-        if !(c.domain.ends_with("youtube.com") || c.domain.ends_with("google.com")) {
+        if !(in_site(&c.domain, "youtube.com") || in_site(&c.domain, "google.com")) {
             continue;
         }
         #[allow(clippy::cast_possible_truncation)]

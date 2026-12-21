@@ -27,6 +27,12 @@ pub struct Cookie {
     pub expires: i64,
 }
 
+/// Whether a cookie domain such as `.youtube.com` is `site` or one of its subdomains.
+pub(crate) fn in_site(domain: &str, site: &str) -> bool {
+    let bare = domain.trim_start_matches('.');
+    bare == site || bare.strip_suffix(site).is_some_and(|h| h.ends_with('.'))
+}
+
 impl Cookie {
     fn matches(&self, host: &str, path: &str, now: i64) -> bool {
         let bare = self.domain.trim_start_matches('.');
@@ -139,7 +145,7 @@ impl Jar {
     #[must_use]
     pub fn has_session(&self) -> bool {
         self.iter().any(|c| {
-            SESSION_COOKIES.contains(&c.name.as_str()) && c.domain.ends_with("youtube.com")
+            SESSION_COOKIES.contains(&c.name.as_str()) && in_site(&c.domain, "youtube.com")
         })
     }
 
@@ -158,6 +164,15 @@ impl Jar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn site_match_stops_at_a_label_boundary() {
+        assert!(in_site(".youtube.com", "youtube.com"));
+        assert!(in_site("www.youtube.com", "youtube.com"));
+        assert!(in_site("youtube.com", "youtube.com"));
+        assert!(!in_site(".notyoutube.com", "youtube.com"));
+        assert!(!in_site("youtube.com.evil.example", "youtube.com"));
+    }
 
     const NOW: i64 = 1_800_000_000;
     const TEXT: &str = "# Netscape HTTP Cookie File\n\
