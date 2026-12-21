@@ -1,13 +1,16 @@
 //! Sign-in in a Chromium profile that lives only as long as the sign-in.
 
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
+use command_fds::{CommandFdExt, FdMapping};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, ChildStderr, Command};
+use tokio::net::unix::pipe;
+use tokio::process::{Child, Command};
 
 use crate::cdp::{CdpError, Connection};
 use crate::jar::{Cookie, Jar};
@@ -147,12 +150,21 @@ impl SignIn {
         let profile = tempfile::Builder::new()
             .prefix("profile-")
             .tempdir_in(&config.work_dir)?;
-        // Port 0 makes Chromium report itself as automated (navigator.webdriver),
-        // and Google refuses to sign in such a browser.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")?
-            .local_addr()?
-            .port();
-        let mut cmd = chromium_command(&config, profile.path(), port);
+        // The pipes reach only this process; a debugging port is open to every local user.
+        let (browser_reads, to_browser) = std::io::pipe()?;
+        let (from_browser, browser_writes) = std::io::pipe()?;
+        let mut cmd = chromium_command(&config, profile.path());
+        cmd.fd_mappings(vec![
+            FdMapping {
+                parent_fd: OwnedFd::from(browser_reads),
+                child_fd: 3,
+            },
+            FdMapping {
+                parent_fd: OwnedFd::from(browser_writes),
+                child_fd: 4,
+            },
+        ])
+        .map_err(|e| SignInError::Io(std::io::Error::other(e)))?;
         let xvfb = if std::env::var_os("DISPLAY").is_some() {
             None
         } else {
@@ -167,22 +179,32 @@ impl SignIn {
             Some(xvfb)
         };
         let mut child = cmd.spawn()?;
-        let stderr = child.stderr.take().ok_or(SignInError::Exited)?;
-
-        let ws_url = match tokio::time::timeout(config.start_timeout, endpoint(stderr, port)).await
+        // The child holds its own copies of fd 3 and 4 now; these would keep the pipes
+        // open after Chromium exits.
+        drop(cmd);
+        let conn = Connection::new(
+            pipe::Sender::from_owned_fd(OwnedFd::from(to_browser))?,
+            pipe::Receiver::from_owned_fd(OwnedFd::from(from_browser))?,
+        );
+        let version = match tokio::time::timeout(
+            config.start_timeout,
+            conn.call(None, "Browser.getVersion", json!({})),
+        )
+        .await
         {
-            Ok(Ok(url)) => url,
+            Ok(Ok(version)) => version,
             Ok(Err(e)) => {
                 let _ = child.kill().await;
-                return Err(e);
+                return Err(match e {
+                    CdpError::Closed => SignInError::Exited,
+                    e => e.into(),
+                });
             }
             Err(_) => {
                 let _ = child.kill().await;
                 return Err(SignInError::StartTimeout);
             }
         };
-        let conn = Connection::connect(&ws_url).await?;
-        let version = conn.call(None, "Browser.getVersion", json!({})).await?;
         let user_agent = version["userAgent"].as_str().unwrap_or_default().to_owned();
 
         // The first tab can show up a moment after the debugging port.
@@ -310,13 +332,15 @@ impl SignIn {
     }
 }
 
-/// Command line of the sign-in browser, with the profile, the debugging port and the first page.
-fn chromium_command(config: &SignInConfig, profile: &std::path::Path, port: u16) -> Command {
+/// Command line of the sign-in browser, with the profile, the debugging pipe and the first page.
+fn chromium_command(config: &SignInConfig, profile: &std::path::Path) -> Command {
     let (width, height) = config.window;
     let mut cmd = Command::new(&config.chromium);
     cmd.arg(format!("--user-data-dir={}", profile.display()))
-        .arg(format!("--remote-debugging-port={port}"))
-        .arg("--remote-debugging-address=127.0.0.1")
+        .arg("--remote-debugging-pipe")
+        // The pipe marks the browser as automated (navigator.webdriver), and Google
+        // refuses to sign in such a browser.
+        .arg("--disable-blink-features=AutomationControlled")
         .args([
             "--no-first-run",
             "--no-default-browser-check",
@@ -335,7 +359,7 @@ fn chromium_command(config: &SignInConfig, profile: &std::path::Path, port: u16)
     cmd.arg(&config.url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true);
     cmd
 }
@@ -394,25 +418,6 @@ fn xauthority(cookie: &[u8; 16]) -> Vec<u8> {
         out.extend_from_slice(field);
     }
     out
-}
-
-/// Reads the browser endpoint from the `DevTools listening on` line of Chromium's own
-/// stderr, then drains the rest. The endpoint path carries a random id, so another
-/// process that holds `port` cannot pose as the browser.
-async fn endpoint(stderr: ChildStderr, port: u16) -> Result<String, SignInError> {
-    let mut lines = BufReader::new(stderr).lines();
-    let prefix = format!("ws://127.0.0.1:{port}/devtools/browser/");
-    while let Some(line) = lines.next_line().await? {
-        if let Some(url) = line.strip_prefix("DevTools listening on ")
-            && url.starts_with(&prefix)
-        {
-            let url = url.to_owned();
-            // Chromium blocks once a full pipe has no reader.
-            tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-            return Ok(url);
-        }
-    }
-    Err(SignInError::Exited)
 }
 
 /// Fields of a CDP `Network.Cookie` that the jar needs.

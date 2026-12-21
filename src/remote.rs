@@ -73,6 +73,9 @@ pub struct RemoteSignIn {
 
 impl RemoteSignIn {
     /// Binds the page to `addr`; the path holds a random token that [`Self::path`] returns.
+    ///
+    /// The page speaks plain HTTP and carries what the user types, the Google password
+    /// included, so `addr` belongs on loopback or behind a TLS proxy.
     pub async fn bind(addr: SocketAddr) -> Result<Self, RemoteError> {
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes)?;

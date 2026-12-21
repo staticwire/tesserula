@@ -45,6 +45,11 @@ fn required<'a>(args: &'a [String], flag: &str) -> Result<&'a str> {
 async fn login(args: &[String]) -> Result<ExitCode> {
     let out = PathBuf::from(required(args, "--out")?);
     let listen: SocketAddr = value(args, "--listen").unwrap_or(DEFAULT_LISTEN).parse()?;
+    // The page carries the Google password in plain HTTP; other hosts reach it
+    // through an SSH tunnel or a TLS proxy.
+    if !listen.ip().is_loopback() {
+        return Err(format!("--listen {listen} is not a loopback address").into());
+    }
     let work = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

@@ -1,4 +1,4 @@
-//! Minimal Chrome `DevTools` Protocol client over one websocket.
+//! Minimal Chrome `DevTools` Protocol client over the pipes of `--remote-debugging-pipe`.
 //!
 //! It sends only the commands it is asked to send. Automation libraries enable
 //! domains and override settings on every page, and pages can see some of that.
@@ -7,15 +7,15 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::pipe;
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CdpError {
-    #[error("websocket failed: {0}")]
-    Socket(#[from] tokio_tungstenite::tungstenite::Error),
+    #[error("pipe failed: {0}")]
+    Pipe(#[from] std::io::Error),
     #[error("{method} failed: {message}")]
     Command { method: String, message: String },
     #[error("the browser closed the connection")]
@@ -39,10 +39,10 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Connects to `ws_url`, the `webSocketDebuggerUrl` of `/json/version`.
-    pub async fn connect(ws_url: &str) -> Result<Self, CdpError> {
-        let (socket, _) = tokio_tungstenite::connect_async(ws_url).await?;
-        let (mut sink, mut stream) = socket.split();
+    /// Talks to Chromium over the pipes it reads on fd 3 and writes on fd 4; every
+    /// message is one JSON object followed by a NUL byte.
+    #[must_use]
+    pub fn new(mut to_browser: pipe::Sender, from_browser: pipe::Receiver) -> Self {
         let (out, mut outgoing) = mpsc::unbounded_channel::<String>();
         let (events, _) = broadcast::channel(256);
         let inner = Arc::new(Inner {
@@ -53,24 +53,30 @@ impl Connection {
         });
         tokio::spawn(async move {
             while let Some(text) = outgoing.recv().await {
-                if sink.send(Message::text(text)).await.is_err() {
+                let mut msg = text.into_bytes();
+                msg.push(0);
+                if to_browser.write_all(&msg).await.is_err() {
                     break;
                 }
             }
         });
         let reader = Arc::clone(&inner);
         tokio::spawn(async move {
-            while let Some(Ok(msg)) = stream.next().await {
-                let Ok(text) = msg.to_text() else { continue };
-                let Ok(value) = serde_json::from_str::<Value>(text) else {
-                    continue;
-                };
-                reader.dispatch(value);
+            let mut from_browser = BufReader::new(from_browser);
+            let mut msg = Vec::new();
+            while matches!(from_browser.read_until(0, &mut msg).await, Ok(n) if n > 0) {
+                if msg.last() == Some(&0) {
+                    msg.pop();
+                }
+                if let Ok(value) = serde_json::from_slice::<Value>(&msg) {
+                    reader.dispatch(value);
+                }
+                msg.clear();
             }
             // Dropping the senders fails every call still waiting.
             reader.lock_pending().clear();
         });
-        Ok(Self { inner })
+        Self { inner }
     }
 
     /// Sends `method` to the browser, or to the target that `session` is attached to.
