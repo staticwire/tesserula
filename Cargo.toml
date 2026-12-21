@@ -1,6 +1,6 @@
 [package]
 name = "tesserula"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # Keep in step with rust-toolchain.toml.
 rust-version = "1.100"
