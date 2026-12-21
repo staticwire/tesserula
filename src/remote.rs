@@ -64,28 +64,63 @@ pub enum RemoteError {
     SignIn(#[from] SignInError),
 }
 
-/// Sign-in page that waits on a listening socket.
-#[derive(Debug)]
-pub struct RemoteSignIn {
-    listener: TcpListener,
+/// Sign-in page as an axum [`Router`], for a server that the caller already runs.
+///
+/// The router answers `/{token}/` and `/{token}/ws`; nest it under a prefix to share a server.
+#[derive(Debug, Clone)]
+pub struct SignInPage {
     token: String,
 }
 
-impl RemoteSignIn {
-    /// Binds the page to `addr`; the path holds a random token that [`Self::path`] returns.
-    ///
-    /// The page speaks plain HTTP and carries what the user types, the Google password
-    /// included, so `addr` belongs on loopback or behind a TLS proxy.
-    pub async fn bind(addr: SocketAddr) -> Result<Self, RemoteError> {
+impl SignInPage {
+    /// Draws the random token that the page path holds.
+    pub fn new() -> Result<Self, RemoteError> {
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes)?;
         let token = bytes.iter().fold(String::new(), |mut s, b| {
             let _ = write!(s, "{b:02x}");
             s
         });
+        Ok(Self { token })
+    }
+
+    /// Path of the page, such as `/3f9c.../`. Whoever has it controls the browser.
+    #[must_use]
+    pub fn path(&self) -> String {
+        format!("/{}/", self.token)
+    }
+
+    /// Routes that show the browser of `sign_in` and send input back to it.
+    ///
+    /// The page carries what the user types, so the server belongs on loopback.
+    pub fn router(&self, sign_in: &SignIn) -> Router {
+        let shared = Shared {
+            page: sign_in.page().clone(),
+            token: self.token.clone(),
+            busy: Arc::default(),
+        };
+        Router::new()
+            .route("/{token}/", get(index))
+            .route("/{token}/ws", get(socket))
+            .with_state(shared)
+    }
+}
+
+/// Sign-in page that waits on a listening socket.
+#[derive(Debug)]
+pub struct RemoteSignIn {
+    listener: TcpListener,
+    page: SignInPage,
+}
+
+impl RemoteSignIn {
+    /// Binds the page to `addr`; the path holds a random token that [`Self::path`] returns.
+    ///
+    /// `addr` belongs on loopback; other hosts reach the page through an SSH tunnel.
+    pub async fn bind(addr: SocketAddr) -> Result<Self, RemoteError> {
         Ok(Self {
+            page: SignInPage::new()?,
             listener: TcpListener::bind(addr).await?,
-            token,
         })
     }
 
@@ -96,7 +131,7 @@ impl RemoteSignIn {
     /// Path of the page, such as `/3f9c.../`. Whoever has it controls the browser.
     #[must_use]
     pub fn path(&self) -> String {
-        format!("/{}/", self.token)
+        self.page.path()
     }
 
     /// Serves the page until the user signs in, then stops serving and returns the session.
@@ -120,15 +155,7 @@ impl RemoteSignIn {
     }
 
     fn serve(self, sign_in: &SignIn) -> tokio::task::JoinHandle<std::io::Result<()>> {
-        let shared = Shared {
-            page: sign_in.page().clone(),
-            token: self.token,
-            busy: Arc::default(),
-        };
-        let app = Router::new()
-            .route("/{token}/", get(index))
-            .route("/{token}/ws", get(socket))
-            .with_state(shared);
+        let app = self.page.router(sign_in);
         tokio::spawn(axum::serve(self.listener, app).into_future())
     }
 }

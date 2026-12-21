@@ -14,4 +14,4 @@ pub mod remote;
 pub use browser::{SignIn, SignInConfig, SignedIn};
 pub use check::{SessionState, check};
 pub use jar::{Cookie, Jar};
-pub use remote::RemoteSignIn;
+pub use remote::{RemoteSignIn, SignInPage};
