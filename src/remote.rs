@@ -210,8 +210,24 @@ async fn stream(mut socket: WebSocket, page: &Page) -> Result<(), CdpError> {
     .await?;
     let (inputs, queue) = tokio::sync::mpsc::channel(1024);
     let forwarder = tokio::spawn(forward(page.clone(), queue));
+    let mut done = page.done();
+    // Checked once at the start too, for a viewer who connects after the sign-in ended.
+    done.mark_changed();
+    let mut told = false;
     let result = loop {
         tokio::select! {
+            changed = done.changed(), if !told => {
+                // Without its sender the sign-in is gone, and the frames stop on their own.
+                if changed.is_err() {
+                    told = true;
+                } else if *done.borrow_and_update() {
+                    told = true;
+                    let msg = json!({ "done": true }).to_string();
+                    if socket.send(Message::Text(msg.into())).await.is_err() {
+                        break Ok(());
+                    }
+                }
+            }
             event = events.next() => {
                 let Some((method, params)) = event else { break Ok(()) };
                 if method != "Page.screencastFrame" {

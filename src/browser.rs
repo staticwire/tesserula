@@ -3,6 +3,7 @@
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use command_fds::{CommandFdExt, FdMapping};
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::unix::pipe;
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 
 use crate::cdp::{CdpError, Connection};
 use crate::jar::{Cookie, Jar, in_site};
@@ -20,13 +22,6 @@ pub const SIGN_IN_URL: &str = "https://accounts.google.com/ServiceLogin?service=
 
 /// How long each step of a shutdown may take before Chromium is killed.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// How long the note about the end of the sign-in stays on the screen.
-const DONE_SHOWN_FOR: Duration = Duration::from_secs(2);
-
-/// Note that replaces the last page of the sign-in.
-const DONE_PAGE: &str = "<body style=\"font: 24px sans-serif; text-align: center; padding-top: 30vh\">\
-    <p><b>Signed in to YouTube.</b></p><p>You can close this page.</p></body>";
 
 /// How to run Chromium for a sign-in.
 #[derive(Debug, Clone)]
@@ -97,12 +92,19 @@ pub struct SignedIn {
 pub struct Page {
     conn: Connection,
     session: String,
+    /// Turns true once the cookies of a sign-in are collected.
+    done: Arc<watch::Sender<bool>>,
 }
 
 impl Page {
     /// Sends `method` to the tab.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, CdpError> {
         self.conn.call(Some(&self.session), method, params).await
+    }
+
+    /// Turns true once the cookies of a sign-in are collected.
+    pub(crate) fn done(&self) -> watch::Receiver<bool> {
+        self.done.subscribe()
     }
 
     /// Events of this tab only.
@@ -194,6 +196,7 @@ async fn attach(conn: &Connection) -> Result<Page, SignInError> {
             .as_str()
             .unwrap_or_default()
             .to_owned(),
+        done: Arc::new(watch::channel(false).0),
     };
     page.call("Page.enable", json!({})).await?;
     // Keyboard input reaches only a focused page, and the user types in another window.
@@ -350,28 +353,8 @@ impl SignIn {
             jar: self.cookies().await?,
             user_agent: self.user_agent.clone(),
         };
-        self.show_done().await;
+        self.page.done.send_replace(true);
         Ok(signed_in)
-    }
-
-    /// Replaces the last page Google showed with a note that the sign-in is over, and gives
-    /// the screencast time to send it before Chromium closes.
-    async fn show_done(&self) {
-        let shown = async {
-            let nav = self
-                .page
-                .call("Page.navigate", json!({ "url": "about:blank" }))
-                .await?;
-            self.page
-                .call(
-                    "Page.setDocumentContent",
-                    json!({ "frameId": nav["frameId"], "html": DONE_PAGE }),
-                )
-                .await
-        };
-        if tokio::time::timeout(DONE_SHOWN_FOR, shown).await.is_ok() {
-            tokio::time::sleep(DONE_SHOWN_FOR).await;
-        }
     }
 
     /// Asks Chromium to close, then kills it; every step has a time limit.

@@ -11,6 +11,9 @@
   button { padding: 6px 10px; font: inherit; }
   #screen { display: block; max-width: 100%; margin: 0 auto; cursor: default; outline: none; }
   #status { opacity: .7; }
+  #done { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; background: rgba(17, 17, 17, .92); font-size: 22px; text-align: center; padding: 24px; }
+  #done[hidden] { display: none; }
+  #done b { font-size: 30px; }
 </style>
 </head>
 <body>
@@ -22,6 +25,11 @@
   <span id="status">connecting...</span>
 </header>
 <img id="screen" tabindex="0" alt="">
+<div id="done" hidden>
+  <b>Signed in to YouTube</b>
+  <span>The cookies are collected and the browser is closing.</span>
+  <span>This page has done its job. You can close it.</span>
+</div>
 <script>
 "use strict";
 const screen = document.getElementById("screen");
@@ -33,9 +41,16 @@ let size = { w: 1, h: 1 };
 const send = (input, params) => ws.readyState === 1 && ws.send(JSON.stringify({ input, params }));
 
 ws.onopen = () => { status.textContent = "connected"; };
-ws.onclose = () => { status.textContent = "closed: the sign-in is over or the server stopped"; };
+let finished = false;
+ws.onclose = () => { if (!finished) status.textContent = "closed: the sign-in is over or the server stopped"; };
 ws.onmessage = (e) => {
   const f = JSON.parse(e.data);
+  if (f.done) {
+    finished = true;
+    status.textContent = "done: cookies collected, you can close this page";
+    document.getElementById("done").hidden = false;
+    return;
+  }
   size = { w: f.w, h: f.h };
   screen.src = "data:image/jpeg;base64," + f.jpeg;
 };
