@@ -72,9 +72,11 @@ function key(name, down) {
   send("key", p);
 }
 screen.addEventListener("keydown", (e) => {
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  // Windows reports AltGr, which types @ or letters such as ą on many layouts, as Ctrl+Alt.
+  if (e.metaKey || e.ctrlKey !== e.altKey) return;
   e.preventDefault();
-  if (e.key.length === 1) send("text", { text: e.key });
+  // One character, counted by code point: emoji and other astral characters take two UTF-16 units.
+  if ([...e.key].length === 1) send("text", { text: e.key });
   else if (e.key in CODES) key(e.key, true);
 });
 screen.addEventListener("keyup", (e) => {

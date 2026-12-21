@@ -138,6 +138,19 @@ async fn page_forwards_click_and_typing() -> common::Result<()> {
     let value = common::wait_for(&page, INPUT_VALUE, &json!("hello")).await?;
     assert_eq!(value, "hello");
 
+    // Keys pressed over the picture: a Cyrillic letter, an emoji, and @ through AltGr,
+    // which Windows reports as Ctrl+Alt (modifiers 1 | 2).
+    common::eval(&view, "document.getElementById('screen').focus()").await?;
+    for (key, modifiers) in [("ж", 0), ("😀", 0), ("@", 3)] {
+        view.call(
+            "Input.dispatchKeyEvent",
+            json!({"type": "keyDown", "key": key, "modifiers": modifiers}),
+        )
+        .await?;
+    }
+    let value = common::wait_for(&page, INPUT_VALUE, &json!("helloж😀@")).await?;
+    assert_eq!(value, "helloж😀@");
+
     viewer.cancel().await;
     run.abort();
     Ok(())

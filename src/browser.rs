@@ -336,7 +336,9 @@ impl SignIn {
 fn chromium_command(config: &SignInConfig, profile: &std::path::Path) -> Command {
     let (width, height) = config.window;
     let mut cmd = Command::new(&config.chromium);
-    cmd.arg(format!("--user-data-dir={}", profile.display()))
+    // Chromium writes under HOME, which is read-only or missing for a service user.
+    cmd.env("HOME", profile)
+        .arg(format!("--user-data-dir={}", profile.display()))
         .arg("--remote-debugging-pipe")
         // The pipe marks the browser as automated (navigator.webdriver), and Google
         // refuses to sign in such a browser.
