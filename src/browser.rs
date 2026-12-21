@@ -21,6 +21,13 @@ pub const SIGN_IN_URL: &str = "https://accounts.google.com/ServiceLogin?service=
 /// How long each step of a shutdown may take before Chromium is killed.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long the note about the end of the sign-in stays on the screen.
+const DONE_SHOWN_FOR: Duration = Duration::from_secs(2);
+
+/// Note that replaces the last page of the sign-in.
+const DONE_PAGE: &str = "<body style=\"font: 24px sans-serif; text-align: center; padding-top: 30vh\">\
+    <p><b>Signed in to YouTube.</b></p><p>You can close this page.</p></body>";
+
 /// How to run Chromium for a sign-in.
 #[derive(Debug, Clone)]
 pub struct SignInConfig {
@@ -131,6 +138,74 @@ impl PageEvents {
     }
 }
 
+/// Logs where the sign-in tab goes, so an address the browser refuses shows up in the log.
+async fn log_navigations(mut events: PageEvents) {
+    while let Some((method, params)) = events.next().await {
+        let frame = &params["frame"];
+        if method != "Page.frameNavigated" || frame.get("parentId").is_some() {
+            continue;
+        }
+        if let Some(url) = frame["unreachableUrl"].as_str() {
+            tracing::warn!(
+                url = without_query(url),
+                "the sign-in tab cannot open an address"
+            );
+        } else {
+            let url = frame["url"].as_str().unwrap_or_default();
+            tracing::debug!(
+                url = without_query(url),
+                "the sign-in tab opened an address"
+            );
+        }
+    }
+}
+
+/// `url` without its query and fragment, which can carry sign-in tokens.
+fn without_query(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
+}
+
+/// Attaches to the first tab, which can show up a moment after the debugging pipe, and
+/// starts logging where it goes.
+async fn attach(conn: &Connection) -> Result<Page, SignInError> {
+    let mut target = None;
+    for _ in 0..50 {
+        let targets = conn.call(None, "Target.getTargets", json!({})).await?;
+        target = targets["targetInfos"]
+            .as_array()
+            .and_then(|t| t.iter().find(|t| t["type"] == "page"))
+            .cloned();
+        if target.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let target = target.ok_or(SignInError::NoPage)?;
+    let attached = conn
+        .call(
+            None,
+            "Target.attachToTarget",
+            json!({ "targetId": target["targetId"], "flatten": true }),
+        )
+        .await?;
+    let page = Page {
+        conn: conn.clone(),
+        session: attached["sessionId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    };
+    page.call("Page.enable", json!({})).await?;
+    // Keyboard input reaches only a focused page, and the user types in another window.
+    page.call(
+        "Emulation.setFocusEmulationEnabled",
+        json!({ "enabled": true }),
+    )
+    .await?;
+    tokio::spawn(log_navigations(page.events()));
+    Ok(page)
+}
+
 /// Running Chromium that waits for the user to sign in.
 #[derive(Debug)]
 pub struct SignIn {
@@ -207,45 +282,11 @@ impl SignIn {
         };
         let user_agent = version["userAgent"].as_str().unwrap_or_default().to_owned();
 
-        // The first tab can show up a moment after the debugging port.
-        let mut target = None;
-        for _ in 0..50 {
-            let targets = conn.call(None, "Target.getTargets", json!({})).await?;
-            target = targets["targetInfos"]
-                .as_array()
-                .and_then(|t| t.iter().find(|t| t["type"] == "page"))
-                .cloned();
-            if target.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let target = target.ok_or(SignInError::NoPage)?;
-        let attached = conn
-            .call(
-                None,
-                "Target.attachToTarget",
-                json!({ "targetId": target["targetId"], "flatten": true }),
-            )
-            .await?;
-        let session = attached["sessionId"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        // Keyboard input reaches only a focused page, and the user types in another window.
-        conn.call(
-            Some(&session),
-            "Emulation.setFocusEmulationEnabled",
-            json!({ "enabled": true }),
-        )
-        .await?;
+        let page = attach(&conn).await?;
         Ok(Self {
             config,
             child,
-            page: Page {
-                conn: conn.clone(),
-                session,
-            },
+            page,
             conn,
             user_agent,
             xvfb,
@@ -305,10 +346,32 @@ impl SignIn {
             }
         }
         tokio::time::sleep(self.config.settle).await;
-        Ok(SignedIn {
+        let signed_in = SignedIn {
             jar: self.cookies().await?,
             user_agent: self.user_agent.clone(),
-        })
+        };
+        self.show_done().await;
+        Ok(signed_in)
+    }
+
+    /// Replaces the last page Google showed with a note that the sign-in is over, and gives
+    /// the screencast time to send it before Chromium closes.
+    async fn show_done(&self) {
+        let shown = async {
+            let nav = self
+                .page
+                .call("Page.navigate", json!({ "url": "about:blank" }))
+                .await?;
+            self.page
+                .call(
+                    "Page.setDocumentContent",
+                    json!({ "frameId": nav["frameId"], "html": DONE_PAGE }),
+                )
+                .await
+        };
+        if tokio::time::timeout(DONE_SHOWN_FOR, shown).await.is_ok() {
+            tokio::time::sleep(DONE_SHOWN_FOR).await;
+        }
     }
 
     /// Asks Chromium to close, then kills it; every step has a time limit.
@@ -465,6 +528,15 @@ fn to_jar(cookies: Vec<CdpCookie>) -> Jar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logged_addresses_drop_query_and_fragment() {
+        assert_eq!(
+            without_query("https://accounts.google.com/CheckCookie?continue=x#y"),
+            "https://accounts.google.com/CheckCookie"
+        );
+        assert_eq!(without_query("about:blank"), "about:blank");
+    }
 
     /// First byte of the X server's answer to a connection setup: 1 accepts, 0 refuses.
     async fn x_setup(display: &str, auth: Option<&[u8; 16]>) -> std::io::Result<u8> {
