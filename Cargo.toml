@@ -1,0 +1,44 @@
+[package]
+name = "tesserula"
+version = "0.1.0"
+edition = "2024"
+# Keep in step with rust-toolchain.toml.
+rust-version = "1.100"
+description = "Sign in to YouTube in an isolated browser profile and keep the session cookies for yt-dlp"
+license = "MIT"
+repository = "https://github.com/staticwire/tesserula"
+keywords = ["youtube", "cookies", "yt-dlp", "chromium"]
+categories = ["web-programming::http-client"]
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["ws", "http1", "tokio"] }
+futures = { version = "0.3", default-features = false, features = ["std"] }
+getrandom = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3.27.0"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "time", "macros", "fs", "net", "sync", "rt-multi-thread", "signal", "process", "io-util"] }
+tokio-tungstenite = "0.28"
+url = "2.5.9"
+
+[dev-dependencies]
+futures = "0.3"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "rt-multi-thread"] }
+tokio-tungstenite = "0.28"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"

@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in to YouTube</title>
+<style>
+  body { margin: 0; font: 15px system-ui, sans-serif; background: #111; color: #eee; }
+  header { padding: 8px 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  #type { flex: 1; min-width: 12em; padding: 6px; font: inherit; }
+  button { padding: 6px 10px; font: inherit; }
+  #screen { display: block; max-width: 100%; margin: 0 auto; cursor: default; outline: none; }
+  #status { opacity: .7; }
+</style>
+</head>
+<body>
+<header>
+  <input id="type" placeholder="Type or paste here, it goes to the focused field" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <button data-key="Backspace">Backspace</button>
+  <button data-key="Tab">Tab</button>
+  <button data-key="Enter">Enter</button>
+  <span id="status">connecting...</span>
+</header>
+<img id="screen" tabindex="0" alt="">
+<script>
+"use strict";
+const screen = document.getElementById("screen");
+const status = document.getElementById("status");
+const typed = document.getElementById("type");
+const ws = new WebSocket(location.href.replace(/^http/, "ws") + "ws");
+let size = { w: 1, h: 1 };
+
+const send = (input, params) => ws.readyState === 1 && ws.send(JSON.stringify({ input, params }));
+
+ws.onopen = () => { status.textContent = "connected"; };
+ws.onclose = () => { status.textContent = "closed: the sign-in is over or the server stopped"; };
+ws.onmessage = (e) => {
+  const f = JSON.parse(e.data);
+  size = { w: f.w, h: f.h };
+  screen.src = "data:image/jpeg;base64," + f.jpeg;
+};
+
+function point(e) {
+  const r = screen.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width * size.w, y: (e.clientY - r.top) / r.height * size.h };
+}
+const BUTTONS = ["left", "middle", "right"];
+screen.addEventListener("mousedown", (e) => {
+  e.preventDefault(); screen.focus();
+  send("mouse", { type: "mousePressed", ...point(e), button: BUTTONS[e.button] || "left", clickCount: e.detail || 1 });
+});
+screen.addEventListener("mouseup", (e) => {
+  send("mouse", { type: "mouseReleased", ...point(e), button: BUTTONS[e.button] || "left", clickCount: e.detail || 1 });
+});
+// One pointer move per animation frame is enough for hover effects.
+let moved = null;
+screen.addEventListener("mousemove", (e) => {
+  if (moved === null) requestAnimationFrame(() => { send("mouse", { type: "mouseMoved", ...moved }); moved = null; });
+  moved = point(e);
+});
+screen.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  send("mouse", { type: "mouseWheel", ...point(e), deltaX: e.deltaX, deltaY: e.deltaY });
+}, { passive: false });
+screen.addEventListener("contextmenu", (e) => e.preventDefault());
+
+// Windows virtual key codes for the keys that type no text.
+const CODES = { Backspace: 8, Tab: 9, Enter: 13, Escape: 27, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46, Home: 36, End: 35 };
+function key(name, down) {
+  const p = { type: down ? "rawKeyDown" : "keyUp", key: name, code: name, windowsVirtualKeyCode: CODES[name] || 0 };
+  if (down && name === "Enter") p.text = "\r";
+  send("key", p);
+}
+screen.addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  e.preventDefault();
+  if (e.key.length === 1) send("text", { text: e.key });
+  else if (e.key in CODES) key(e.key, true);
+});
+screen.addEventListener("keyup", (e) => {
+  if (e.key in CODES) { e.preventDefault(); key(e.key, false); }
+});
+screen.addEventListener("paste", (e) => {
+  e.preventDefault();
+  send("text", { text: e.clipboardData.getData("text") });
+});
+
+// Phones send no usable key events, so text goes through a real input field.
+typed.addEventListener("input", () => {
+  if (typed.value) { send("text", { text: typed.value }); typed.value = ""; }
+});
+typed.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === "Backspace" && !typed.value) { e.preventDefault(); key(e.key, true); key(e.key, false); }
+});
+for (const b of document.querySelectorAll("button[data-key]")) {
+  b.addEventListener("click", () => { key(b.dataset.key, true); key(b.dataset.key, false); });
+}
+</script>
+</body>
+</html>

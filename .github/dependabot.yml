@@ -1,0 +1,23 @@
+version: 2
+# Hostile releases get a week to be found and pulled before Dependabot proposes them; its security
+# updates skip that week
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      cargo:
+        patterns: ["*"]
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    # CodeQL refuses an analyze step of another version than its init step
+    groups:
+      codeql-action:
+        patterns: ["github/codeql-action*"]
