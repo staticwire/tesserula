@@ -44,3 +44,12 @@ todo = "warn"
 print_stdout = "warn"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
+
+# Dependencies build without debug info, this crate keeps line tables for
+# backtraces. Incremental caches are off: they grow by gigabytes.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
