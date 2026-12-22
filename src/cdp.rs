@@ -29,7 +29,8 @@ struct Inner {
     out: mpsc::UnboundedSender<String>,
     pending: Pending,
     next: AtomicU64,
-    events: broadcast::Sender<Value>,
+    /// Taken when Chromium closes its pipe, which ends every event stream.
+    events: Mutex<Option<broadcast::Sender<Value>>>,
 }
 
 /// Connection to the browser endpoint; clones share it.
@@ -49,7 +50,7 @@ impl Connection {
             out,
             pending: Mutex::default(),
             next: AtomicU64::new(1),
-            events,
+            events: Mutex::new(Some(events)),
         });
         tokio::spawn(async move {
             while let Some(text) = outgoing.recv().await {
@@ -73,8 +74,9 @@ impl Connection {
                 }
                 msg.clear();
             }
-            // Dropping the senders fails every call still waiting.
+            // Dropping the senders fails every call still waiting and ends every event stream.
             reader.lock_pending().clear();
+            reader.lock_events().take();
         });
         Self { inner }
     }
@@ -110,11 +112,21 @@ impl Connection {
     /// Every event from now on, as the raw message with `method`, `params` and `sessionId`.
     #[must_use]
     pub fn events(&self) -> broadcast::Receiver<Value> {
-        self.inner.events.subscribe()
+        match self.inner.lock_events().as_ref() {
+            Some(events) => events.subscribe(),
+            // The sender drops at once, so the stream is over from the start.
+            None => broadcast::channel(1).1,
+        }
     }
 }
 
 impl Inner {
+    fn lock_events(&self) -> std::sync::MutexGuard<'_, Option<broadcast::Sender<Value>>> {
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn lock_pending(
         &self,
     ) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<Result<Value, String>>>> {
@@ -125,7 +137,9 @@ impl Inner {
 
     fn dispatch(&self, mut value: Value) {
         let Some(id) = value.get("id").and_then(Value::as_u64) else {
-            let _ = self.events.send(value);
+            if let Some(events) = self.lock_events().as_ref() {
+                let _ = events.send(value);
+            }
             return;
         };
         let Some(tx) = self.lock_pending().remove(&id) else {
@@ -140,5 +154,24 @@ impl Inner {
             None => Ok(value.get_mut("result").map_or(Value::Null, Value::take)),
         };
         let _ = tx.send(answer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::broadcast::error::RecvError;
+
+    #[tokio::test]
+    async fn events_end_when_the_browser_closes_its_pipe() -> std::io::Result<()> {
+        let (to_browser, _browser_reads) = pipe::pipe()?;
+        let (browser_writes, from_browser) = pipe::pipe()?;
+        let conn = Connection::new(to_browser, from_browser);
+        let mut before = conn.events();
+        drop(browser_writes);
+        assert!(matches!(before.recv().await, Err(RecvError::Closed)));
+        let mut after = conn.events();
+        assert!(matches!(after.recv().await, Err(RecvError::Closed)));
+        Ok(())
     }
 }

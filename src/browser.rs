@@ -3,6 +3,7 @@
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use command_fds::{CommandFdExt, FdMapping};
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::unix::pipe;
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 
 use crate::cdp::{CdpError, Connection};
 use crate::jar::{Cookie, Jar, in_site};
@@ -90,12 +92,19 @@ pub struct SignedIn {
 pub struct Page {
     conn: Connection,
     session: String,
+    /// Turns true once the cookies of a sign-in are collected.
+    done: Arc<watch::Sender<bool>>,
 }
 
 impl Page {
     /// Sends `method` to the tab.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, CdpError> {
         self.conn.call(Some(&self.session), method, params).await
+    }
+
+    /// Turns true once the cookies of a sign-in are collected.
+    pub(crate) fn done(&self) -> watch::Receiver<bool> {
+        self.done.subscribe()
     }
 
     /// Events of this tab only.
@@ -129,6 +138,75 @@ impl PageEvents {
             }
         }
     }
+}
+
+/// Logs where the sign-in tab goes, so an address the browser refuses shows up in the log.
+async fn log_navigations(mut events: PageEvents) {
+    while let Some((method, params)) = events.next().await {
+        let frame = &params["frame"];
+        if method != "Page.frameNavigated" || frame.get("parentId").is_some() {
+            continue;
+        }
+        if let Some(url) = frame["unreachableUrl"].as_str() {
+            tracing::warn!(
+                url = without_query(url),
+                "the sign-in tab cannot open an address"
+            );
+        } else {
+            let url = frame["url"].as_str().unwrap_or_default();
+            tracing::debug!(
+                url = without_query(url),
+                "the sign-in tab opened an address"
+            );
+        }
+    }
+}
+
+/// `url` without its query and fragment, which can carry sign-in tokens.
+fn without_query(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
+}
+
+/// Attaches to the first tab, which can show up a moment after the debugging pipe, and
+/// starts logging where it goes.
+async fn attach(conn: &Connection) -> Result<Page, SignInError> {
+    let mut target = None;
+    for _ in 0..50 {
+        let targets = conn.call(None, "Target.getTargets", json!({})).await?;
+        target = targets["targetInfos"]
+            .as_array()
+            .and_then(|t| t.iter().find(|t| t["type"] == "page"))
+            .cloned();
+        if target.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let target = target.ok_or(SignInError::NoPage)?;
+    let attached = conn
+        .call(
+            None,
+            "Target.attachToTarget",
+            json!({ "targetId": target["targetId"], "flatten": true }),
+        )
+        .await?;
+    let page = Page {
+        conn: conn.clone(),
+        session: attached["sessionId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        done: Arc::new(watch::channel(false).0),
+    };
+    page.call("Page.enable", json!({})).await?;
+    // Keyboard input reaches only a focused page, and the user types in another window.
+    page.call(
+        "Emulation.setFocusEmulationEnabled",
+        json!({ "enabled": true }),
+    )
+    .await?;
+    tokio::spawn(log_navigations(page.events()));
+    Ok(page)
 }
 
 /// Running Chromium that waits for the user to sign in.
@@ -207,45 +285,11 @@ impl SignIn {
         };
         let user_agent = version["userAgent"].as_str().unwrap_or_default().to_owned();
 
-        // The first tab can show up a moment after the debugging port.
-        let mut target = None;
-        for _ in 0..50 {
-            let targets = conn.call(None, "Target.getTargets", json!({})).await?;
-            target = targets["targetInfos"]
-                .as_array()
-                .and_then(|t| t.iter().find(|t| t["type"] == "page"))
-                .cloned();
-            if target.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let target = target.ok_or(SignInError::NoPage)?;
-        let attached = conn
-            .call(
-                None,
-                "Target.attachToTarget",
-                json!({ "targetId": target["targetId"], "flatten": true }),
-            )
-            .await?;
-        let session = attached["sessionId"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        // Keyboard input reaches only a focused page, and the user types in another window.
-        conn.call(
-            Some(&session),
-            "Emulation.setFocusEmulationEnabled",
-            json!({ "enabled": true }),
-        )
-        .await?;
+        let page = attach(&conn).await?;
         Ok(Self {
             config,
             child,
-            page: Page {
-                conn: conn.clone(),
-                session,
-            },
+            page,
             conn,
             user_agent,
             xvfb,
@@ -305,10 +349,12 @@ impl SignIn {
             }
         }
         tokio::time::sleep(self.config.settle).await;
-        Ok(SignedIn {
+        let signed_in = SignedIn {
             jar: self.cookies().await?,
             user_agent: self.user_agent.clone(),
-        })
+        };
+        self.page.done.send_replace(true);
+        Ok(signed_in)
     }
 
     /// Asks Chromium to close, then kills it; every step has a time limit.
@@ -465,6 +511,15 @@ fn to_jar(cookies: Vec<CdpCookie>) -> Jar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logged_addresses_drop_query_and_fragment() {
+        assert_eq!(
+            without_query("https://accounts.google.com/CheckCookie?continue=x#y"),
+            "https://accounts.google.com/CheckCookie"
+        );
+        assert_eq!(without_query("about:blank"), "about:blank");
+    }
 
     /// First byte of the X server's answer to a connection setup: 1 accepts, 0 refuses.
     async fn x_setup(display: &str, auth: Option<&[u8; 16]>) -> std::io::Result<u8> {
