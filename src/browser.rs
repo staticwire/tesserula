@@ -1,5 +1,6 @@
 //! Sign-in in a Chromium profile that lives only as long as the sign-in.
 
+use std::ffi::OsString;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -20,10 +21,32 @@ use crate::jar::{Cookie, Jar, in_site};
 /// Google sign-in that returns to `YouTube` once it is done.
 pub const SIGN_IN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F";
 
+/// Variables that Chromium and Xvfb inherit beside `LC_*`; the others can hold secrets.
+const INHERITED: [&str; 15] = [
+    "PATH",
+    "TMPDIR",
+    "TZ",
+    "LANG",
+    "LANGUAGE",
+    "FONTCONFIG_FILE",
+    "FONTCONFIG_PATH",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+];
+
 /// How long each step of a shutdown may take before Chromium is killed.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How to run Chromium for a sign-in.
+///
+/// Chromium and Xvfb inherit only `PATH`, `TMPDIR`, `TZ`, `LANG`, `LANGUAGE`, `LC_*`, the proxy
+/// variables, `FONTCONFIG_FILE` and `FONTCONFIG_PATH`; Chromium also `DISPLAY` and `XAUTHORITY`.
 #[derive(Debug, Clone)]
 pub struct SignInConfig {
     /// Chromium or Chrome binary.
@@ -243,7 +266,11 @@ impl SignIn {
             },
         ])
         .map_err(|e| SignInError::Io(std::io::Error::other(e)))?;
-        let xvfb = if std::env::var_os("DISPLAY").is_some() {
+        let xvfb = if let Some(display) = std::env::var_os("DISPLAY") {
+            cmd.env("DISPLAY", display);
+            if let Some(auth) = std::env::var_os("XAUTHORITY") {
+                cmd.env("XAUTHORITY", auth);
+            }
             None
         } else {
             let xvfb = tokio::time::timeout(
@@ -382,8 +409,10 @@ impl SignIn {
 fn chromium_command(config: &SignInConfig, profile: &std::path::Path) -> Command {
     let (width, height) = config.window;
     let mut cmd = Command::new(&config.chromium);
-    // Chromium writes under HOME, which is read-only or missing for a service user.
-    cmd.env("HOME", profile)
+    cmd.env_clear()
+        .envs(inherited(std::env::vars_os()))
+        // Chromium writes under HOME, which is read-only or missing for a service user.
+        .env("HOME", profile)
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("--remote-debugging-pipe")
         // The pipe marks the browser as automated (navigator.webdriver), and Google
@@ -412,6 +441,16 @@ fn chromium_command(config: &SignInConfig, profile: &std::path::Path) -> Command
     cmd
 }
 
+/// Variables of `vars` that Chromium and Xvfb inherit.
+fn inherited(
+    vars: impl Iterator<Item = (OsString, OsString)>,
+) -> impl Iterator<Item = (OsString, OsString)> {
+    vars.filter(|(name, _)| {
+        INHERITED.iter().any(|inherited| name == inherited)
+            || name.as_encoded_bytes().starts_with(b"LC_")
+    })
+}
+
 /// Private X server: only clients with its random cookie may connect, so other local
 /// users cannot watch or type into the sign-in.
 #[derive(Debug)]
@@ -434,6 +473,8 @@ impl Xvfb {
         let mut auth = tempfile::Builder::new().prefix("xauth-").tempfile_in(dir)?;
         std::io::Write::write_all(auth.as_file_mut(), &xauthority(&cookie))?;
         let mut child = Command::new(binary)
+            .env_clear()
+            .envs(inherited(std::env::vars_os()))
             .args(["-displayfd", "1", "-nolisten", "tcp", "-auth"])
             .arg(auth.path())
             .args(["-screen", "0"])
@@ -519,6 +560,52 @@ mod tests {
             "https://accounts.google.com/CheckCookie"
         );
         assert_eq!(without_query("about:blank"), "about:blank");
+    }
+
+    #[test]
+    fn programs_inherit_only_listed_variables() {
+        let inherited_of = |names: &[&str]| -> Vec<String> {
+            inherited(names.iter().map(|name| (name.into(), "x".into())))
+                .filter_map(|(name, _)| name.into_string().ok())
+                .collect()
+        };
+        let listed = [
+            "PATH",
+            "TMPDIR",
+            "TZ",
+            "LANG",
+            "LANGUAGE",
+            "LC_ALL",
+            "LC_CTYPE",
+            "FONTCONFIG_FILE",
+            "FONTCONFIG_PATH",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+        ];
+        assert_eq!(inherited_of(&listed), listed);
+        let others = [
+            "CANARY_PASSWORD",
+            "HOME",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XAUTHORITY",
+            "PATH_TOKEN",
+            "MANPATH",
+            "TZDIR",
+            "LANG_KEY",
+            "MY_LC_ALL",
+            "LC",
+            "path",
+            "http_proxy_password",
+            "MY_HTTP_PROXY",
+        ];
+        assert_eq!(inherited_of(&others), [""; 0]);
     }
 
     /// First byte of the X server's answer to a connection setup: 1 accepts, 0 refuses.
